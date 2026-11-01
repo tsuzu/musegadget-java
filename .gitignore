@@ -1,0 +1,25 @@
+# Build output
+/out/
+*.class
+*.jar
+*.aar
+
+# Muse Gadgets runtime state — contains identity, pairing material and tokens.
+# Never commit state directories or pairing/token files.
+state/
+.state/
+*.pairing.json
+pairing.json
+identity.json
+config.json
+commands.d/
+*.sock
+
+# Editor / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+*~
+*.swp
