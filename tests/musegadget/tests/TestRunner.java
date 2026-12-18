@@ -31,6 +31,7 @@ public final class TestRunner {
         names.add("LinkClientTest"); suites.add(LinkClientTest::runAll);
         names.add("ExecutorTest");   suites.add(ExecutorTest::runAll);
         names.add("ServiceTest");    suites.add(ServiceTest::runAll);
+        names.add("VoiceCallTest");  suites.add(VoiceCallTest::runAll);
 
         int failed = 0;
         for (int i = 0; i < suites.size(); i++) {

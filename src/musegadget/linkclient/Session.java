@@ -27,6 +27,7 @@ import musegadget.noise.Transport;
 import musegadget.streaming.Streaming;
 import musegadget.streaming.StreamingRequest;
 import musegadget.streaming.StreamingSession;
+import musegadget.voicecall.VoiceCall;
 import musegadget.wirejson.Obj;
 import musegadget.wirejson.WireJson;
 
@@ -39,7 +40,7 @@ import musegadget.wirejson.WireJson;
  * {@link #close()}, which stops a running {@link #run()} and makes it
  * return {@link Outcome#STOPPED}.
  */
-public final class Session implements StreamingSession {
+public final class Session implements StreamingSession, VoiceCall.VoiceTransport {
 
     /** Configures a Session; the Go port's Option functions as fluent setters. */
     public static final class Options {

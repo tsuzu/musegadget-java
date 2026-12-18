@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
+import musegadget.MuseGadgetException;
 import musegadget.config.Config;
 import musegadget.executor.Executor;
 import musegadget.identity.Identity;
@@ -72,7 +73,55 @@ public class Service {
         return invokeSlots;
     }
     private volatile Session current;
+    private volatile VoiceSession currentVoice;
+    /** Serializes pairing load/refresh so the control loop and a voice
+     * session cannot rotate (and revoke) each other's refresh token. */
+    private final Object pairingLock = new Object();
     private final CountDownLatch stopLatch = new CountDownLatch(1);
+
+    /**
+     * A live, unregistered voice session (app id {@code hatch-web}) plus
+     * the thread running it. Close it after the call ends; closing is
+     * idempotent and waits briefly for the session thread.
+     */
+    public static final class VoiceSession implements AutoCloseable {
+        public final Session session;
+        public final String deviceId;
+        private volatile Thread thread;
+        private volatile Outcome outcome;
+        private volatile RuntimeException failure;
+
+        private VoiceSession(Session session, String deviceId) {
+            this.session = session;
+            this.deviceId = deviceId;
+        }
+
+        /** How the session ended, or null while it is still running. */
+        public Outcome outcome() {
+            return outcome;
+        }
+
+        /** The failure that ended the session thread, if any. */
+        public RuntimeException failure() {
+            return failure;
+        }
+
+        @Override
+        public void close() {
+            try {
+                session.close();
+            } catch (RuntimeException ignored) {
+            }
+            Thread t = thread;
+            if (t != null && t != Thread.currentThread()) {
+                try {
+                    t.join(5_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
 
     /** Builds a session for one VM (Go: Service.SessionFactory). */
     @FunctionalInterface
@@ -123,6 +172,10 @@ public class Service {
             } catch (RuntimeException ignored) {
             }
         }
+        VoiceSession voice = currentVoice;
+        if (voice != null) {
+            voice.close();
+        }
     }
 
     /** Sleep that returns false when stop() was called. */
@@ -154,6 +207,99 @@ public class Service {
     /** Returns the running session, if any. */
     public Session currentSession() {
         return current;
+    }
+
+    /**
+     * Opens the separate, unregistered session a realtime voice call
+     * rides on, mirroring the reference client: app id {@code hatch-web},
+     * device registration skipped (so the registered control session and
+     * its commands stay up), no device commands advertised, display name
+     * {@code "Muse voice"}. Blocks until the Noise transport is ready.
+     * The caller owns the returned handle and must close it after the
+     * call; only one voice session is tracked for {@link #stop()}.
+     */
+    public VoiceSession openVoiceSession() {
+        if (identity == null) {
+            throw new MuseGadgetException("voice session: no device identity");
+        }
+        MuseApi.VM vm;
+        String noiseHost;
+        synchronized (pairingLock) {
+            Map<String, Object> pairing = loadPairing();
+            if (pairing == null) {
+                throw new MuseGadgetException(
+                        "voice session: not paired; run `musegadget pair` to set up");
+            }
+            warnIfSDKTokenChanged(pairing);
+            pairing = maybeRefresh(pairing, false);
+            if (pairing == null) {
+                throw new MuseGadgetException(
+                        "voice session: device token refresh failed; pairing may be revoked");
+            }
+            String api = MuseApi.apiRoot(strValue(pairing, "api_url_v2"));
+            MuseApi.FetchResult fetched =
+                    MuseApi.fetchVMsWithStatus(strValue(pairing, "access_token"), api);
+            Integer status = fetched.status();
+            if (status != null && status == 401) {
+                pairing = maybeRefresh(pairing, true);
+                if (pairing == null) {
+                    throw new MuseGadgetException(
+                            "voice session: device token rejected and refresh failed");
+                }
+                fetched = MuseApi.fetchVMsWithStatus(
+                        strValue(pairing, "access_token"), api);
+                status = fetched.status();
+            }
+            if (fetched.vms() == null) {
+                throw new MuseGadgetException("voice session: could not fetch VMs"
+                        + (status != null ? " (HTTP " + status + ")" : ""));
+            }
+            vm = pickVM(fetched.vms());
+            if (vm == null) {
+                throw new MuseGadgetException("voice session: no Muse VM available");
+            }
+            noiseHost = strValue(pairing, "noise_host");
+            if (noiseHost.isEmpty()) {
+                noiseHost = DEFAULT_NOISE_HOST;
+            }
+        }
+        String vmId = vm.id != null && !vm.id.isEmpty() ? vm.id : vm.name;
+        DeviceDescription device = new DeviceDescription(
+                identity.nodeID(), "Muse voice", Executor.VERSION,
+                new LinkedHashMap<String, Object>());
+        RunCommandFunc unsupported = (name, params, timeoutMs) -> {
+            Map<String, Object> reply = new LinkedHashMap<>();
+            reply.put("ok", false);
+            reply.put("error", "device commands are not available on the voice session");
+            return reply;
+        };
+        Session session = new Session(noiseHost, vmId, vm.authToken, device, unsupported,
+                new Session.Options()
+                        .appId("hatch-web")
+                        .registerDevice(false)
+                        .invokeSlots(slots()));
+        VoiceSession handle = new VoiceSession(session, identity.nodeID());
+        currentVoice = handle;
+        Thread thread = new Thread(() -> {
+            try {
+                handle.outcome = session.run();
+            } catch (RuntimeException e) {
+                handle.failure = e;
+            }
+        }, "musegadget-voice-session");
+        thread.setDaemon(true);
+        handle.thread = thread;
+        thread.start();
+        try {
+            session.waitTransportReady(35_000);
+        } catch (RuntimeException e) {
+            handle.close();
+            if (currentVoice == handle) {
+                currentVoice = null;
+            }
+            throw e;
+        }
+        return handle;
     }
 
     /**
@@ -372,6 +518,26 @@ public class Service {
      * (Go: maybeRefresh.)
      */
     public Map<String, Object> maybeRefresh(Map<String, Object> pairing, boolean force) {
+        synchronized (pairingLock) {
+            return maybeRefreshLocked(pairing, force);
+        }
+    }
+
+    private Map<String, Object> maybeRefreshLocked(Map<String, Object> pairing, boolean force) {
+        // Another path (control loop vs. voice session) may have rotated
+        // the tokens since this record was loaded; refreshing with the
+        // stale refresh token could revoke the live pairing.
+        try {
+            Map<String, Object> latest = loadPairing();
+            if (latest != null
+                    && intValue(latest, "access_token_saved_at")
+                            > intValue(pairing, "access_token_saved_at")) {
+                pairing = latest;
+                force = false;
+            }
+        } catch (RuntimeException ignored) {
+            // Keep the caller's record; the refresh below surfaces errors.
+        }
         long age = now().getEpochSecond() - intValue(pairing, "access_token_saved_at");
         if (!force && age < TOKEN_REFRESH_AGE_S) {
             return pairing;

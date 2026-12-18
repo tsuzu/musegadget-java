@@ -88,7 +88,8 @@ with 0600 permissions in the state directory; never commit that directory.
 | `musegadget.streaming` | `streaming` | HTTP stream multiplexing over a Noise session, NDJSON reader |
 | `musegadget.linkclient` | `linkclient` | `/link-control` (little-endian u32 length prefix + JSON; registration uses `platform: "linux"` / `device_family: "homehub"`), `send_chat` / `send_voice` / `send_image`, `subscribe_chat`, TTS (with legacy fallback on 404). WebSocket sits behind `WsTransport`; the production implementation uses `java.net.http.WebSocket` |
 | `musegadget.executor` | `executor` | `device.health`, `system.run`, drop-in commands, `file.read` / `file.write` (96 KiB cap, atomic writes via a `.musegadget-partial` file) |
-| `musegadget.service` | `service` | Reconnect supervisor (backoff, gated token refresh), local API over a Unix domain socket, pair orchestration |
+| `musegadget.service` | `service` | Reconnect supervisor (backoff, gated token refresh), local API over a Unix domain socket, pair orchestration, `openVoiceSession()` for realtime calls |
+| `musegadget.voicecall` | — | Realtime voice call client: NDJSON over a duplex Noise HTTP stream (`POST /voice/realtime?call_id=…`, `hatch.voice.call.start` + capability offer), PCM16LE mono 24 kHz mic frames (40 ms), reply-audio gating/interruption (`ReplyGate`), half-duplex mic gating, `/voice/end-call` cleanup. Blocking-thread API: supply an `AudioSource`/`AudioSink`, call `run()`, hang up with `stop()` |
 | `musegadget.cli` | `cmd/musegadget` | Entry point: `pair` / `run` / `send-user-msg` / `info` / `unpair` |
 
 ### Link registration notes
